@@ -1,3 +1,10 @@
+avaota-sun55i-cedar-codec (0.4.4+sun55i20261227) unstable; urgency=medium
+
+  * Add full-range BT.601 H.264 signalling for VIN capture.
+  * Keep the original H.264 entry points and their BT.709 defaults.
+
+ -- Local T527 Packaging <local-packaging@example.org>  Sun, 27 Dec 2026 06:30:00 +0800
+
 avaota-sun55i-cedar-codec (0.4.3+sun55i20261125) unstable; urgency=medium
 
   * Add JPEG encoding and probeable H.265 bridge support.

@@ -47,7 +47,12 @@ Cedar libraries install under `/usr/lib/aarch64-linux-gnu/avaota-cedar`. FFmpeg 
 
 The encoder package includes `libavaota-cedar-bridge.so`, a small NV12-to-H.264 API for external applications.
 
-Install the encoder development package and compile the included hardware test on the target:
+For full-range BT.601 NV12 from VIN, use
+`avaota_cedar_h264_open_scaled_bt601`. It signals the matrix in the H.264
+VUI and preserves the DMA layout. The original H.264 entry points still
+use BT.709. Tested with One-KVM on an Avaota A1 and a 32-pin LT6911C.
+
+Build the smoke test with the ARM64 development package and run it on the target.
 
 ```sh
 gcc -O2 tests/cedar_h264_smoke.c $(pkg-config --cflags --libs avaota-cedar-encoder) -o cedar-h264-smoke

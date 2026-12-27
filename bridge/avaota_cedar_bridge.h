@@ -16,6 +16,10 @@ struct cedar_h264 *avaota_cedar_h264_open(int width, int height, int fps,
 struct cedar_h264 *avaota_cedar_h264_open_scaled(int input_width, int input_height,
                                                  int output_width, int output_height,
                                                  int fps, int bitrate, int gop);
+/* Full-range BT.601 NV12, as produced by the LT6911C VIN path. */
+struct cedar_h264 *avaota_cedar_h264_open_scaled_bt601(int width, int height,
+                                                       int output_width, int output_height,
+                                                       int fps, int bitrate, int gop);
 struct cedar_h264 *avaota_cedar_h265_open_scaled(int input_width, int input_height,
                                                  int output_width, int output_height,
                                                  int fps, int bitrate, int gop);

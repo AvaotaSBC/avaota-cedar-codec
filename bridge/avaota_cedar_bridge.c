@@ -65,8 +65,9 @@ void avaota_cedar_h264_close(struct cedar_h264 *ctx)
 }
 
 static struct cedar_h264 *cedar_open_scaled(int codec, int width, int height,
-                                                 int output_width, int output_height,
-                                                 int fps, int bitrate, int gop)
+                                            int output_width, int output_height,
+                                            int fps, int bitrate, int gop,
+                                            unsigned char matrix_coefficients)
 {
     struct cedar_h264 *ctx;
     VencBaseConfig base = {0};
@@ -123,31 +124,33 @@ static struct cedar_h264 *cedar_open_scaled(int codec, int width, int height,
         if (VideoEncSetParameter(ctx->encoder, VENC_IndexParamH265Param, &h265))
             goto fail;
     } else {
-    param.bEntropyCodingCABAC = 1;
-    param.nBitrate = bitrate;
-    param.nFramerate = fps;
-    param.nMaxKeyInterval = gop;
-    param.nCodingMode = VENC_FRAME_CODING;
-    param.sProfileLevel.nProfile = VENC_H264ProfileHigh;
-    param.sProfileLevel.nLevel = VENC_H264Level51;
-    param.sQPRange.nMinqp = 10;
-    param.sQPRange.nMaxqp = 50;
-    if (VideoEncSetParameter(ctx->encoder, VENC_IndexParamH264Param, &param))
-        goto fail;
-    signal.video_format = DEFAULT;
-    signal.full_range_flag = 1;
-    signal.transfer_characteristics = 1;
-    signal.matrix_coefficients = 1;
-    signal.src_colour_primaries = VENC_BT709;
-    signal.dst_colour_primaries = VENC_BT709;
-    if (VideoEncSetParameter(ctx->encoder, VENC_IndexParamH264VideoSignal,
-                             &signal))
-        goto fail;
-    if (!getenv("AVAOTA_CEDAR_FAST_ENC") ||
-        strcmp(getenv("AVAOTA_CEDAR_FAST_ENC"), "0") != 0) {
-        int fast = 1;
-        VideoEncSetParameter(ctx->encoder, VENC_IndexParamFastEnc, &fast);
-    }
+        param.bEntropyCodingCABAC = 1;
+        param.nBitrate = bitrate;
+        param.nFramerate = fps;
+        param.nMaxKeyInterval = gop;
+        param.nCodingMode = VENC_FRAME_CODING;
+        param.sProfileLevel.nProfile = VENC_H264ProfileHigh;
+        param.sProfileLevel.nLevel = VENC_H264Level51;
+        param.sQPRange.nMinqp = 10;
+        param.sQPRange.nMaxqp = 50;
+        if (VideoEncSetParameter(ctx->encoder, VENC_IndexParamH264Param, &param))
+            goto fail;
+        signal.video_format = DEFAULT;
+        signal.full_range_flag = 1;
+        signal.transfer_characteristics = 1;
+        /* Describe the input YCbCr conversion, keeping RGB primaries
+         * unchanged. This only changes the VUI, never the NV12 samples. */
+        signal.matrix_coefficients = matrix_coefficients;
+        signal.src_colour_primaries = VENC_BT709;
+        signal.dst_colour_primaries = VENC_BT709;
+        if (VideoEncSetParameter(ctx->encoder, VENC_IndexParamH264VideoSignal,
+                                 &signal))
+            goto fail;
+        if (!getenv("AVAOTA_CEDAR_FAST_ENC") ||
+            strcmp(getenv("AVAOTA_CEDAR_FAST_ENC"), "0") != 0) {
+            int fast = 1;
+            VideoEncSetParameter(ctx->encoder, VENC_IndexParamFastEnc, &fast);
+        }
     }
     VideoEncSetParameter(ctx->encoder, VENC_IndexParamSetVbvSize, &vbv);
     base.memops = ctx->memops;
@@ -189,7 +192,15 @@ struct cedar_h264 *avaota_cedar_h264_open_scaled(int width, int height,
                                                  int fps, int bitrate, int gop)
 {
     return cedar_open_scaled(VENC_CODEC_H264, width, height, output_width,
-                             output_height, fps, bitrate, gop);
+                             output_height, fps, bitrate, gop, VENC_BT709);
+}
+
+struct cedar_h264 *avaota_cedar_h264_open_scaled_bt601(int width, int height,
+                                                       int output_width, int output_height,
+                                                       int fps, int bitrate, int gop)
+{
+    return cedar_open_scaled(VENC_CODEC_H264, width, height, output_width,
+                             output_height, fps, bitrate, gop, BT601_525);
 }
 
 struct cedar_h264 *avaota_cedar_h265_open_scaled(int width, int height,
@@ -197,7 +208,7 @@ struct cedar_h264 *avaota_cedar_h265_open_scaled(int width, int height,
                                                  int fps, int bitrate, int gop)
 {
     return cedar_open_scaled(VENC_CODEC_H265, width, height, output_width,
-                             output_height, fps, bitrate, gop);
+                             output_height, fps, bitrate, gop, VENC_BT709);
 }
 
 struct cedar_h264 *avaota_cedar_jpeg_open_scaled(int width, int height,
@@ -206,7 +217,7 @@ struct cedar_h264 *avaota_cedar_jpeg_open_scaled(int width, int height,
 {
     struct cedar_h264 *ctx = cedar_open_scaled(VENC_CODEC_JPEG, width, height,
                                                 output_width, output_height, fps,
-                                                bitrate, 1);
+                                                bitrate, 1, VENC_BT709);
     if (ctx && VideoEncSetParameter(ctx->encoder, VENC_IndexParamJpegQuality, &quality)) {
         cedar_destroy(ctx);
         return NULL;
