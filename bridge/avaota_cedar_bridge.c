@@ -24,7 +24,6 @@ struct cedar_h264 {
     int bitrate;
     int fps;
     int gop;
-    unsigned int frames;
     int input_allocated;
     int ve_fd;
     int codec;
@@ -75,7 +74,6 @@ static struct cedar_h264 *cedar_open_scaled(int codec, int width, int height,
     VencH265Param h265 = {0};
     VencH264VideoSignal signal = {0};
     VencHeaderData header = {0};
-    VencAllocateBufferParam alloc = {0};
     unsigned int vbv = 12 * 1024 * 1024;
 
     if (width < 16 || height < 16 || width > 4096 || height > 4096 ||
@@ -175,12 +173,6 @@ static struct cedar_h264 *cedar_open_scaled(int codec, int width, int height,
         memcpy(ctx->header, header.pBuffer, header.nLength);
         ctx->header_len = header.nLength;
     }
-    alloc.nBufferNum = 1;
-    alloc.nSizeY = (unsigned int)(width * ctx->aligned_height);
-    alloc.nSizeC = alloc.nSizeY / 2;
-    if (AllocInputBuffer(ctx->encoder, &alloc))
-        goto fail;
-    ctx->input_allocated = 1;
     return ctx;
 fail:
     cedar_destroy(ctx);
@@ -251,17 +243,109 @@ int avaota_cedar_h264_force_keyframe(struct cedar_h264 *ctx)
                                 &force) ? -EIO : 0;
 }
 
-static int has_idr(const unsigned char *data, size_t len, int codec)
+/* VideoEncInit creates the input queue. Only CPU copies need a private
+ * allocation. VIN already supplies complete, imported NV12 frames. */
+static int ensure_copy_input(struct cedar_h264 *ctx)
 {
-    size_t i;
-    for (i = 0; i + 4 < len; i++) {
-        if (data[i] || data[i + 1] || data[i + 2] != 1)
-            continue;
-        if (codec == VENC_CODEC_H264 ? (data[i + 3] & 0x1f) == 5 :
-            ((data[i + 3] >> 1) & 0x3f) >= 16 && ((data[i + 3] >> 1) & 0x3f) <= 23)
-            return 1;
+    VencAllocateBufferParam alloc = {0};
+
+    if (ctx->input_allocated)
+        return 0;
+    alloc.nBufferNum = 1;
+    alloc.nSizeY = (unsigned int)(ctx->width * ctx->aligned_height);
+    alloc.nSizeC = alloc.nSizeY / 2;
+    if (AllocInputBuffer(ctx->encoder, &alloc))
+        return -ENOMEM;
+    ctx->input_allocated = 1;
+    return 0;
+}
+
+/* When the keyframe flag is clear, stop at the first VCL NAL. Carry
+ * the Annex B prefix across VBV wrap without scanning the slice payload. */
+static int is_random_access(const VencOutputBuffer *out, int codec)
+{
+    const unsigned char *parts[] = {out->pData0, out->pData1, out->pData2};
+    size_t sizes[] = {out->nSize0, out->nSize1, out->nSize2};
+    unsigned int zeros = 0;
+    int header = 0;
+
+    if (codec == VENC_CODEC_JPEG || (out->nFlag & VENC_BUFFERFLAG_KEYFRAME))
+        return 1;
+    for (size_t part = 0; part < 3; ++part) {
+        for (size_t i = 0; i < sizes[part]; ++i) {
+            unsigned char byte = parts[part][i];
+            if (header) {
+                if (codec == VENC_CODEC_H264) {
+                    int type = byte & 0x1f;
+                    if (type >= 1 && type <= 5)
+                        return type == 5;
+                } else {
+                    int type = (byte >> 1) & 0x3f;
+                    if (type <= 31)
+                        return type >= 16 && type <= 23;
+                }
+                header = 0;
+            }
+            header = zeros >= 2 && byte == 1;
+            zeros = byte == 0 ? zeros + 1 : 0;
+        }
     }
     return 0;
+}
+
+static int copy_packet(struct cedar_h264 *ctx, const VencOutputBuffer *out,
+                       unsigned char *dst, size_t capacity,
+                       size_t *written, int *keyframe)
+{
+    const unsigned char *parts[] = {out->pData0, out->pData1, out->pData2};
+    size_t sizes[] = {out->nSize0, out->nSize1, out->nSize2};
+    size_t payload = 0, pos;
+    int key;
+
+    for (size_t i = 0; i < 3; ++i) {
+        if (sizes[i] && !parts[i])
+            return -EIO;
+        if (sizes[i] > capacity - payload)
+            return -ENOSPC;
+        payload += sizes[i];
+    }
+    if (!payload)
+        return -EIO;
+    key = is_random_access(out, ctx->codec);
+    pos = key ? ctx->header_len : 0;
+    if (pos > capacity - payload)
+        return -ENOSPC;
+    if (pos)
+        memcpy(dst, ctx->header, pos);
+    for (size_t i = 0; i < 3; ++i) {
+        if (sizes[i]) {
+            memcpy(dst + pos, parts[i], sizes[i]);
+            pos += sizes[i];
+        }
+    }
+    *written = pos;
+    *keyframe = key;
+    return 0;
+}
+
+/* Reclaim the input from Cedar's used queue only after a successful enqueue.
+ * Both imported and copy-backed frames use the same synchronous API. */
+static int encode_input(struct cedar_h264 *ctx, VencInputBuffer *input,
+                        unsigned char *dst, size_t capacity,
+                        size_t *written, int *keyframe)
+{
+    VencOutputBuffer output = {0};
+    int result = -EIO;
+
+    if (AddOneInputBuffer(ctx->encoder, input))
+        return -EIO;
+    if (!VideoEncodeOneFrame(ctx->encoder) &&
+        !GetOneBitstreamFrame(ctx->encoder, &output)) {
+        result = copy_packet(ctx, &output, dst, capacity, written, keyframe);
+        FreeOneBitStreamFrame(ctx->encoder, &output);
+    }
+    AlreadyUsedInputBuffer(ctx->encoder, input);
+    return result;
 }
 
 int avaota_cedar_h264_encode(struct cedar_h264 *ctx, const unsigned char *nv12,
@@ -269,14 +353,8 @@ int avaota_cedar_h264_encode(struct cedar_h264 *ctx, const unsigned char *nv12,
                               size_t capacity, size_t *written, int *keyframe)
 {
     VencInputBuffer input = {0};
-    VencOutputBuffer output = {0};
     size_t image_size;
-    size_t total;
-    int row;
-    int result = -EIO;
-    int input_owned = 0;
-    int output_owned = 0;
-    int key;
+    int row, result;
 
     if (!ctx || !nv12 || !dst || !written || !keyframe)
         return -EINVAL;
@@ -285,9 +363,11 @@ int avaota_cedar_h264_encode(struct cedar_h264 *ctx, const unsigned char *nv12,
         return -EINVAL;
     *written = 0;
     *keyframe = 0;
+    result = ensure_copy_input(ctx);
+    if (result)
+        return result;
     if (GetOneAllocInputBuffer(ctx->encoder, &input))
         return -EIO;
-    input_owned = 1;
     input.nPts = pts_ms;
     memcpy(input.pAddrVirY, nv12, image_size);
     for (row = ctx->height; row < ctx->aligned_height; row++)
@@ -297,42 +377,11 @@ int avaota_cedar_h264_encode(struct cedar_h264 *ctx, const unsigned char *nv12,
     for (row = ctx->height / 2; row < ctx->aligned_height / 2; row++)
         memcpy(input.pAddrVirC + row * ctx->width,
                input.pAddrVirC + (ctx->height / 2 - 1) * ctx->width, ctx->width);
-    FlushCacheAllocInputBuffer(ctx->encoder, &input);
-    if (AddOneInputBuffer(ctx->encoder, &input) ||
-        VideoEncodeOneFrame(ctx->encoder))
-        goto done;
-    if (GetOneBitstreamFrame(ctx->encoder, &output))
-        goto done;
-    output_owned = 1;
-    key = ctx->codec == VENC_CODEC_JPEG || has_idr(output.pData0, output.nSize0, ctx->codec) ||
-          has_idr(output.pData1, output.nSize1, ctx->codec) || ctx->frames == 0;
-    total = output.nSize0 + output.nSize1 + (key ? ctx->header_len : 0);
-    if (total > capacity) {
-        result = -ENOSPC;
-        goto done;
-    }
-    total = 0;
-    if (key) {
-        memcpy(dst, ctx->header, ctx->header_len);
-        total += ctx->header_len;
-    }
-    memcpy(dst + total, output.pData0, output.nSize0);
-    total += output.nSize0;
-    if (output.nSize1) {
-        memcpy(dst + total, output.pData1, output.nSize1);
-        total += output.nSize1;
-    }
-    *written = total;
-    *keyframe = key;
-    ctx->frames++;
-    result = 0;
-done:
-    if (output_owned)
-        FreeOneBitStreamFrame(ctx->encoder, &output);
-    if (input_owned) {
-        AlreadyUsedInputBuffer(ctx->encoder, &input);
-        ReturnOneAllocInputBuffer(ctx->encoder, &input);
-    }
+    if (FlushCacheAllocInputBuffer(ctx->encoder, &input))
+        result = -EIO;
+    else
+        result = encode_input(ctx, &input, dst, capacity, written, keyframe);
+    ReturnOneAllocInputBuffer(ctx->encoder, &input);
     return result;
 }
 
@@ -370,9 +419,7 @@ int avaota_cedar_h264_encode_imported(struct cedar_h264 *ctx, uint32_t ve_addres
                                       size_t capacity, size_t *written, int *keyframe)
 {
     VencInputBuffer input = {0};
-    VencOutputBuffer output = {0};
-    size_t image_size, total;
-    int key, result = -EIO, input_owned = 0, output_owned = 0;
+    size_t image_size;
 
     if (!ctx || !ve_address || !dst || !written || !keyframe)
         return -EINVAL;
@@ -384,40 +431,5 @@ int avaota_cedar_h264_encode_imported(struct cedar_h264 *ctx, uint32_t ve_addres
     input.pAddrPhyC = (unsigned char *)(uintptr_t)(ve_address + image_size);
     input.nWidth = ctx->width;
     input.nHeight = ctx->height;
-    if (AddOneInputBuffer(ctx->encoder, &input))
-        return -EIO;
-    input_owned = 1;
-    if (VideoEncodeOneFrame(ctx->encoder))
-        goto done;
-    if (GetOneBitstreamFrame(ctx->encoder, &output))
-        goto done;
-    output_owned = 1;
-    key = ctx->codec == VENC_CODEC_JPEG || has_idr(output.pData0, output.nSize0, ctx->codec) ||
-          has_idr(output.pData1, output.nSize1, ctx->codec) || ctx->frames == 0;
-    total = output.nSize0 + output.nSize1 + (key ? ctx->header_len : 0);
-    if (total > capacity) {
-        result = -ENOSPC;
-        goto done;
-    }
-    total = 0;
-    if (key) {
-        memcpy(dst, ctx->header, ctx->header_len);
-        total += ctx->header_len;
-    }
-    memcpy(dst + total, output.pData0, output.nSize0);
-    total += output.nSize0;
-    if (output.nSize1) {
-        memcpy(dst + total, output.pData1, output.nSize1);
-        total += output.nSize1;
-    }
-    *written = total;
-    *keyframe = key;
-    ctx->frames++;
-    result = 0;
-done:
-    if (output_owned)
-        FreeOneBitStreamFrame(ctx->encoder, &output);
-    if (input_owned)
-        AlreadyUsedInputBuffer(ctx->encoder, &input);
-    return result;
+    return encode_input(ctx, &input, dst, capacity, written, keyframe);
 }

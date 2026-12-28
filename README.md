@@ -50,7 +50,9 @@ The encoder package includes `libavaota-cedar-bridge.so`, a small NV12-to-H.264 
 For full-range BT.601 NV12 from VIN, use
 `avaota_cedar_h264_open_scaled_bt601`. It signals the matrix in the H.264
 VUI and preserves the DMA layout. The original H.264 entry points still
-use BT.709. Tested with One-KVM on an Avaota A1 and a 32-pin LT6911C.
+use BT.709. Version 0.4.5 allocates a private input buffer only on the
+first CPU copy. Imported NV12 frames need no extra input allocation.
+Tested with One-KVM on an Avaota A1 and a 32-pin LT6911C through UHD30.
 
 Build the smoke test with the ARM64 development package and run it on the target.
 
